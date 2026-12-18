@@ -2,6 +2,7 @@
 Dialogs for running training and/or inference in GUI.
 """
 
+import math
 import os
 import shutil
 import tempfile
@@ -1084,13 +1085,20 @@ class LearningDialog(QtWidgets.QDialog):
                 )
                 apply_cfg_transforms_to_key_val_dict(tab_cfg_key_val_dict)
 
-                if trained_cfg_info is None:
+                # Base on the selected config: the trained model's, or else the
+                # selected profile/config file without a trained model.
+                base_cfg_info = (
+                    trained_cfg_info
+                    if trained_cfg_info is not None
+                    else self.tabs[tab_name].untrained_config_info_to_use
+                )
+                if base_cfg_info is None:
                     # Config could not be loaded, just use the values from the GUI
                     loaded_cfg_scoped: dict = tab_cfg_key_val_dict
                 else:
                     # Config was loaded, override with the values from the GUI
                     loaded_cfg_scoped = LearningDialog.update_loaded_config(
-                        get_keyval_dict_from_omegaconf(trained_cfg_info.config),
+                        get_keyval_dict_from_omegaconf(base_cfg_info.config),
                         tab_cfg_key_val_dict,
                     )
 
@@ -1235,7 +1243,33 @@ class LearningDialog(QtWidgets.QDialog):
         selection = self.frame_target_selector.get_selection()
         target_key = selection.target_key
 
-        if target_key == "user_labeled":
+        tracking_only = (
+            self.mode == "inference"
+            and self.pipeline_form_widget.current_pipeline_key == "tracking-only"
+        )
+        if tracking_only and target_key in ("user_labeled", "suggestions", "predicted"):
+            # sleap-nn's tracking-only path scopes by `--video_index`/`--frames` and
+            # ignores the `--only_*_frames` filters, so name each video's frames.
+            if target_key == "predicted":
+                # Retracking only touches predictions, so the whole video is the
+                # same as its predicted frames (and keeps the command line short).
+                frame_selection = {
+                    video: None for video, frames in frame_selection.items() if frames
+                }
+            items_for_inference = runners.ItemsForInference(
+                items=[
+                    runners.VideoItemForInference(
+                        video=video,
+                        frames=frames,
+                        labels_path=self.labels_filename,
+                        video_idx=self.labels.videos.index(video),
+                    )
+                    for video, frames in frame_selection.items()
+                    if frames is None or frames
+                ],
+                total_frame_count=frame_count,
+            )
+        elif target_key == "user_labeled":
             items_for_inference = runners.ItemsForInference(
                 items=[
                     runners.DatasetItemForInference(
@@ -1311,6 +1345,23 @@ class LearningDialog(QtWidgets.QDialog):
             can_run = self._validate_id_model()
             if not can_run:
                 message = "Cannot run ID model training without tracks."
+
+        # Connecting single track breaks needs a target instance count, which
+        # sleap-nn takes from max tracks (falling back to max instances). Without
+        # either it fails only after inference has finished, so catch it here.
+        if can_run:
+            form_data = self.pipeline_form_widget.get_form_data()
+            if (
+                form_data.get("tracking.tracker", "none") != "none"
+                and form_data.get("tracking.post_connect_single_breaks")
+                and form_data.get("tracking.max_tracks") is None
+                and form_data.get("_max_instances") is None
+            ):
+                can_run = False
+                message = (
+                    '"Connect Single Track Breaks" needs the number of animals: '
+                    "set Max Tracks (or Max Instances)."
+                )
 
         # Make sure skeleton will be valid for bottom-up inference.
         if self.mode == "training" and self.current_pipeline == "bottom-up":
@@ -1646,9 +1697,11 @@ class TrainingEditorWidget(QtWidgets.QWidget):
         self._require_trained = require_trained
         self.head = head
 
-        # Cache for the largest labeled instance bounding box (computed lazily and
-        # reused across crop-size validations, see `get_config_warnings`).
-        self._max_instance_bbox_size: Optional[float] = None
+        # Cache for the crop size each labeled instance needs (computed lazily
+        # and reused across crop-size validations, see `get_config_warnings`),
+        # keyed by what the measurement depends on.
+        self._required_crop_sizes: Optional[List[float]] = None
+        self._required_crop_sizes_key: Optional[tuple] = None
 
         yaml_name = "training_editor_form"
 
@@ -2099,22 +2152,43 @@ class TrainingEditorWidget(QtWidgets.QWidget):
         hbox.addStretch(1)
         form_layout.setWidget(row, role, container)
 
-    def _get_max_instance_bbox_size(self) -> Optional[float]:
-        """Return the largest labeled-instance bbox dimension (px), cached.
+    def _get_required_crop_sizes(
+        self, data_cfg: OmegaConf, model_cfg: OmegaConf
+    ) -> Optional[List[float]]:
+        """Return the crop size each labeled instance needs, in px, cached.
 
-        Labels do not change over the dialog's lifetime, so the (potentially
-        expensive) scan over all instances is computed once and reused.
+        A crop is centered on the instance's centroid, so what an instance needs
+        is twice its greatest node offset from that centroid -- not its bounding
+        box extent (sleap-nn #748). That depends on the anchor part and on the
+        size-matcher target, so the scan is cached against those rather than for
+        the dialog's lifetime: the labels do not change, but the anchor can.
+
+        Args:
+            data_cfg: Data configuration OmegaConf from the data form.
+            model_cfg: Model configuration OmegaConf from the model form.
+
+        Returns:
+            The required crop sizes in size-matched pixels, or ``None`` if they
+            could not be computed.
         """
         if self._labels is None:
             return None
-        if self._max_instance_bbox_size is None:
-            try:
-                self._max_instance_bbox_size = (
-                    receptivefield.find_max_instance_bbox_size(self._labels)
+        try:
+            inputs = receptivefield.resolve_crop_inputs(
+                data_cfg, model_cfg, self._labels
+            )
+            inputs.pop("anchor_part")
+            inputs.pop("min_crop_size")
+            key = tuple(sorted((k, str(v)) for k, v in inputs.items()))
+            if self._required_crop_sizes_key != key:
+                self._required_crop_sizes = list(
+                    receptivefield.iter_required_crop_sizes(self._labels, **inputs)
                 )
-            except Exception:
-                self._max_instance_bbox_size = None
-        return self._max_instance_bbox_size
+                self._required_crop_sizes_key = key
+        except Exception:
+            self._required_crop_sizes = None
+            self._required_crop_sizes_key = None
+        return self._required_crop_sizes
 
     def get_config_warnings(self) -> List[str]:
         """Return inline warnings about crop size / input scaling.
@@ -2157,18 +2231,25 @@ class TrainingEditorWidget(QtWidgets.QWidget):
                 "to Auto."
             )
 
-        # Explicit crop size smaller than the largest labeled instance (clipping).
+        # Explicit crop size that clips labeled instances. Training warns but
+        # never overrides this -- accepting a clipped tail tip to save GPU memory
+        # is a legitimate trade -- so the dialog warns in the same terms.
         crop_size = OmegaConf.select(
             data_cfg, "data_config.preprocessing.crop_size", default=None
         )
         if crop_size is not None:
-            max_bbox = self._get_max_instance_bbox_size()
-            if max_bbox is not None and crop_size < max_bbox:
-                warnings.append(
-                    f"Crop size ({int(crop_size)}px) is smaller than the largest "
-                    f"labeled instance ({int(round(max_bbox))}px), so instances will "
-                    "be clipped. Increase the crop size or set it to Auto."
-                )
+            required = self._get_required_crop_sizes(data_cfg, model_cfg)
+            if required:
+                n_clipped = sum(1 for r in required if r > crop_size)
+                if n_clipped:
+                    needed = int(math.ceil(max(required)))
+                    warnings.append(
+                        f"Crop size ({int(crop_size)}px) clips {n_clipped} of "
+                        f"{len(required)} labeled instances, whose nodes would be "
+                        f"dropped from the training targets. {needed}px would "
+                        "contain all of them. Increase the crop size or set it to "
+                        "Auto."
+                    )
 
         return warnings
 
@@ -2311,10 +2392,31 @@ class TrainingEditorWidget(QtWidgets.QWidget):
                         default=None,
                     )
 
+                # The crop size is measured after size matching, so the box
+                # needs the same target to be drawn over a native-resolution
+                # preview frame.
+                try:
+                    max_hw = receptivefield.resolve_max_hw(
+                        self._labels,
+                        max_height=OmegaConf.select(
+                            data_form_data,
+                            "data_config.preprocessing.max_height",
+                            default=None,
+                        ),
+                        max_width=OmegaConf.select(
+                            data_form_data,
+                            "data_config.preprocessing.max_width",
+                            default=None,
+                        ),
+                    )
+                except Exception:
+                    max_hw = None
+
                 self._receptive_field_widget.setCropConfig(
                     crop_size=crop_size,
                     scale=rf_image_scale,
                     anchor_part=anchor_part,
+                    max_hw=max_hw,
                 )
 
             self._receptive_field_widget.repaint()
@@ -2522,6 +2624,56 @@ class TrainingEditorWidget(QtWidgets.QWidget):
             return True
         return False
 
+    @staticmethod
+    def _reset_dataset_specific_params(config):
+        """Clear the params of a base config that belong to its own dataset/run."""
+        for key, value in (
+            ("data_config.val_labels_path", None),
+            ("data_config.test_file_path", None),
+            ("data_config.skeletons", []),
+            ("trainer_config.ckpt_dir", None),
+            ("trainer_config.run_name", None),
+        ):
+            # `update` also works when a hand-written config lacks the section.
+            OmegaConf.update(config, key, value, force_add=True)
+
+    @property
+    def untrained_config_info_to_use(self) -> Optional[configs.ConfigFileInfo]:
+        """The selected config when it has no trained model (e.g. a profile).
+
+        Used as the base config for training, so settings the form doesn't show
+        (optimizer, LR scheduler, init weights, ...) come from the selected config
+        instead of falling back to sleap-nn defaults.
+        """
+        if self._cfg_list_widget is None:
+            return None
+
+        selected_config_info: Optional[configs.ConfigFileInfo] = (
+            self._cfg_list_widget.getSelectedConfigInfo()
+        )
+        if (
+            selected_config_info is None
+            or selected_config_info.has_trained_model
+            or not selected_config_info.path
+        ):
+            return None
+
+        # Load a fresh copy so the menu's cached config isn't modified.
+        config_info = configs.ConfigFileInfo.from_config_file(selected_config_info.path)
+        self._reset_dataset_specific_params(config_info.config)
+        # Untrained configs always train from scratch (no trained weights to use).
+        # The bundled profiles hard-code ZMQ ports; GUI runs set live ones and
+        # exported jobs shouldn't open sockets, so clear them as well.
+        # `wandb.name` is cleared for new runs in `get_every_head_config_data`.
+        for key in (
+            "model_config.pretrained_backbone_weights",
+            "model_config.pretrained_head_weights",
+            "trainer_config.zmq.controller_port",
+            "trainer_config.zmq.publish_port",
+        ):
+            OmegaConf.update(config_info.config, key, None, force_add=True)
+        return config_info
+
     @property
     def checkpoint_path(self) -> Optional[str]:
         if self._radio_checkpoint and self._radio_checkpoint.isChecked():
@@ -2569,13 +2721,7 @@ class TrainingEditorWidget(QtWidgets.QWidget):
         if self.use_trained:
             trained_config_info.dont_retrain = True
         else:
-            # Set certain parameters to defaults
-            trained_config = trained_config_info.config
-            trained_config.data_config.val_labels_path = None
-            trained_config.data_config.test_file_path = None
-            trained_config.data_config.skeletons = []
-            trained_config.trainer_config.ckpt_dir = None
-            trained_config.trainer_config.run_name = None
+            self._reset_dataset_specific_params(trained_config_info.config)
 
         if self.resume_training:
             # Get the folder path of trained config and find checkpoint file

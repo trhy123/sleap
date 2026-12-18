@@ -429,14 +429,13 @@ class VideoItemForInference(ItemForInference):
     This allows for inference on an arbitrary list of frames from video.
 
     Attributes:
-        video: the :py:class:`Video` object (which already stores its own path)
-        frames: list of frames for inference; if None, then all frames are used
-        use_absolute_path: whether to use absolute path for inference cli call
         video: The :py:class:`Video` object (which already stores its own path)
         frames: List of frames for inference; if None, then all frames are used
-        labels_path: Path to .slp project; if None, then use video path instead.
-        video_idx: Video index for inference; if None, then first video is used. Only
-            used if labels_path is specified.
+        use_absolute_path: Whether to use absolute path for inference cli call
+        labels_path: Path to the .slp project the video belongs to, if any. Used as
+            `--data_path` whenever it's set (see `uses_labels_path`).
+        video_idx: Index of this video within the project's videos. Passed as
+            `--video_index` when `--data_path` is the project .slp.
     """
 
     video: Video
@@ -446,41 +445,66 @@ class VideoItemForInference(ItemForInference):
     video_idx: int = 0
 
     @property
+    def uses_labels_path(self) -> bool:
+        """Whether inference runs on the project (`--data_path` + `--video_index`).
+
+        Since sleap-nn 0.3.4 (sleap-nn#762), `--data_path project.slp --video_index N`
+        predicts on any frame of video N (all of them, or `--frames`), filtered by the
+        project's annotations. Only the project lets sleap-nn:
+
+        * skip user-labeled frames (`--exclude_user_labeled`); a video file has no
+          annotations to filter on;
+        * retrack the project's predictions (tracking-only, no models);
+        * read embedded (`.pkg.slp`) and image-sequence videos, which have no single
+          video file to point at.
+
+        Falls back to the video file when there is no project path to use.
+        """
+        return bool(self.labels_path)
+
+    @property
     def path(self):
-        if self.labels_path is not None:
+        if self.uses_labels_path:
             return self.labels_path
-        if self.use_absolute_path:
-            return os.path.abspath(self.video.filename)
-        return self.video.filename
+        filename = self.video.filename
+        # Remote videos are passed through verbatim; `abspath` would rewrite a URL
+        # into a cwd-relative path. Local relative paths are already resolved
+        # against the project location by `sleap_io.load_slp`.
+        if self.use_absolute_path and "://" not in str(filename):
+            return os.path.abspath(filename)
+        return filename
 
     @property
     def cli_args(self):
         arg_list = list()
         arg_list.extend(["--data_path", f"{self.path}"])
-        if self.labels_path is not None:
+        # `--video_index` picks one video out of a `.slp`; it has no meaning when
+        # `--data_path` is the video file itself (there is only one video then).
+        if self.uses_labels_path:
             arg_list.extend(["--video_index", str(self.video_idx)])
 
         # TODO: better support for video params
-        if (
-            self.video.backend
-            and hasattr(self.video.backend, "dataset")
-            and self.video.backend.dataset
-        ):
-            arg_list.extend(("--video_dataset", self.video.backend.dataset))
+        # Don't test `backend` for truthiness: that calls `len()`, which reads the
+        # video and raises for one that can't be decoded -- before sleap-nn gets the
+        # chance to report it properly.
+        backend = self.video.backend
+        dataset = getattr(backend, "dataset", None)
+        if dataset:
+            arg_list.extend(("--video_dataset", dataset))
 
-        if (
-            self.video.backend
-            and hasattr(self.video.backend, "input_format")
-            and self.video.backend.input_format
-        ):
-            arg_list.extend(("--video_input_format", self.video.backend.input_format))
+        input_format = getattr(backend, "input_format", None)
+        if input_format:
+            arg_list.extend(("--video_input_format", input_format))
 
-        # -Y represents endpoint of [X, Y) range but inference cli expects
-        # [X, Y-1] range (so add 1 since negative).
-        frame_int_list = list(set([i + 1 if i < 0 else i for i in self.frames]))
-        frame_int_list.sort(reverse=min(frame_int_list) < 0)  # Assumes len of 2 if neg.
+        # No frames means every frame, which is what omitting `--frames` does.
+        if self.frames:
+            # -Y represents endpoint of [X, Y) range but inference cli expects
+            # [X, Y-1] range (so add 1 since negative).
+            frame_int_list = list(set([i + 1 if i < 0 else i for i in self.frames]))
+            # Assumes len of 2 if neg.
+            frame_int_list.sort(reverse=min(frame_int_list) < 0)
 
-        arg_list.extend(("--frames", ",".join(map(str, frame_int_list))))
+            arg_list.extend(("--frames", ",".join(map(str, frame_int_list))))
 
         return arg_list
 
@@ -577,8 +601,8 @@ class InferenceTask:
             cli_args.append("--gui")
         cli_args.extend(
             item_for_inference.cli_args
-        )  # sample inference CLI args: ['--data_path', '...', '--video_index', '0',
-        # '--video_input_format', 'channels_last', '--frames', '0,-2559']
+        )  # sample inference CLI args: ['--data_path', '.../labels.slp',
+        # '--video_index', '0', '--frames', '0,-2559']
 
         # Make path where we'll save predictions (if not specified)
         if output_path is None:
@@ -593,23 +617,29 @@ class InferenceTask:
                 # as the video
                 predictions_dir = os.path.dirname(item_for_inference.video.filename)
 
-            # Build filename with video name and timestamp
+            # Build filename with source name and timestamp. Name it after the
+            # video's own file when it has one. Embedded/image-sequence videos have
+            # no file of their own (every embedded video reports the `.pkg.slp`), so
+            # name those after the project plus the video index to keep per-video
+            # runs from colliding on a single output path.
             timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
-            video_name_prefix = ""
-            if "--video_index" in item_for_inference.cli_args:
-                video_index = int(
-                    item_for_inference.cli_args[
-                        item_for_inference.cli_args.index("--video_index") + 1
-                    ]
+            video = getattr(item_for_inference, "video", None)
+            video_filename = getattr(video, "filename", None)
+            if isinstance(video_filename, (str, Path)) and not str(
+                video_filename
+            ).endswith(".slp"):
+                source_name = os.path.basename(video_filename)
+            elif "--video_index" in item_for_inference.cli_args:
+                video_index = item_for_inference.cli_args[
+                    item_for_inference.cli_args.index("--video_index") + 1
+                ]
+                source_name = (
+                    f"video{video_index}_{os.path.basename(item_for_inference.path)}"
                 )
-                video_name_prefix = Path(self.labels.videos[video_index].filename).name
-            video_name_prefix = (
-                video_name_prefix + "_" if video_name_prefix != "" else ""
-            )
+            else:
+                source_name = os.path.basename(item_for_inference.path)
             output_path = os.path.join(
-                predictions_dir,
-                f"{video_name_prefix}{os.path.basename(item_for_inference.path)}.{timestamp}."
-                "predictions.slp",
+                predictions_dir, f"{source_name}.{timestamp}.predictions.slp"
             )
 
         for job_path in self.trained_job_paths:
@@ -625,6 +655,11 @@ class InferenceTask:
             cli_args.extend(("--model_paths", job_path))
 
         cli_args.extend(["-o", output_path])
+
+        # The Accelerator dropdown; omitting `--device` means "auto" in sleap-nn.
+        device = self.inference_params.get("trainer_config.trainer_accelerator")
+        if device and device != "auto":
+            cli_args.extend(["--device", str(device)])
 
         if "_batch_size" in self.inference_params:
             cli_args.extend(["--batch_size", str(self.inference_params["_batch_size"])])
@@ -681,20 +716,20 @@ class InferenceTask:
                         ]
                     )
 
-            if self.inference_params["tracking.robust"] != 1.0:
+            # "Use max (non-robust)" (robust == 1.0) has to be sent explicitly:
+            # sleap-nn's `--scoring_reduction` defaults to "mean".
+            robust = self.inference_params["tracking.robust"]
+            if robust is None or robust == 1.0:
+                cli_args.extend(["--scoring_reduction", "max"])
+            else:
                 cli_args.extend(["--scoring_reduction", "robust_quantile"])
-                if self.inference_params["tracking.robust"] is not None:
-                    cli_args.extend(
-                        [
-                            "--robust_best_instance",
-                            str(self.inference_params["tracking.robust"]),
-                        ]
-                    )
+                cli_args.extend(["--robust_best_instance", str(robust)])
 
-            if self.inference_params["tracking.similarity"] in ("oks", "instance"):
-                cli_args.extend(["--features", "keypoints"])
-                cli_args.extend(["--scoring_method", "oks"])
-            elif self.inference_params["tracking.similarity"] in (
+            # OKS ("oks"/"instance") leaves `--features`/`--scoring_method` unset:
+            # sleap-nn defaults them to keypoints/oks, and only when they are unset
+            # does it switch single-node skeletons to centroid distance (OKS of a
+            # one-node skeleton is 0 for any motion).
+            if self.inference_params["tracking.similarity"] in (
                 "centroids",
                 "centroid",
             ):
@@ -804,7 +839,11 @@ class InferenceTask:
         # Use replace_predictions when replacing, keep_both when adding
         # See: https://sleap.ai/develop/api/sleap_io.model.labels.html#sleap_io.model.labels.Labels.merge
         prediction_mode = self.inference_params.get("_prediction_mode", "add")
-        if prediction_mode == "replace":
+        # Tracking-only (no models) writes back the project's own instances, user
+        # instances included, with new tracks. Merging that with "keep_both" would
+        # duplicate every instance, so always replace the predictions instead.
+        tracking_only = not self.trained_job_paths
+        if prediction_mode == "replace" or tracking_only:
             self.labels.merge(new_labels, track="name", frame="replace_predictions")
         else:
             self.labels.merge(new_labels, track="name", frame="keep_both")

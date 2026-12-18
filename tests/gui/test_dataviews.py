@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 import sleap_io as sio
 
 from sleap.gui.dataviews import *
@@ -171,27 +170,25 @@ def test_videos_table_unreadable_video(qtbot, centered_pair_predictions):
     assert bad["channels"] == "?"
 
 
-def test_items_setter_ends_reset_on_error(qtbot):
-    """If building a row raises, the model still ends the reset.
+def test_items_setter_skips_bad_rows(qtbot):
+    """A failing item_to_data skips that row instead of crashing the table.
 
-    Leaving the model in a half-reset state (beginResetModel without a matching
-    endResetModel) is what blanks the table, so endResetModel must always run.
+    Regression test for #2861: one unreadable model config took down the
+    entire Evaluation Metrics dialog.
     """
 
-    class RaisingModel(GenericTableModel):
+    class PartiallyRaisingModel(GenericTableModel):
         def item_to_data(self, obj, item):
-            raise RuntimeError("boom")
+            if item == "bad":
+                raise RuntimeError("boom")
+            return {"a": item}
 
-    model = RaisingModel(properties=["a"])
+    model = PartiallyRaisingModel(properties=["a"])
+    model.items = ["good", "bad", "also_good"]
 
-    ended = []
-    real_end = model.endResetModel
-    model.endResetModel = lambda: (ended.append(True), real_end())[1]
-
-    with pytest.raises(RuntimeError):
-        model.items = [object()]
-
-    assert ended == [True]
+    assert len(model._data) == 2
+    assert model._data[0]["a"] == "good"
+    assert model._data[1]["a"] == "also_good"
 
 
 def _checkstate(model, row, key):
@@ -620,3 +617,92 @@ def test_qc_mode_maps_onto_transient_keys(qtbot, centered_pair_predictions):
     assert instance_visible(state, instances[1]) is False
     assert instance_shows_non_visible(state, instances[0], False) is True
     assert instance_shows_non_visible(state, instances[1], False) is False
+
+
+def test_labeled_frame_points_column_ignores_hidden_nodes(qtbot):
+    """Hidden nodes must not count toward the "Points" column.
+
+    A user instance created from a prediction gets real coordinates for the
+    nodes the model did not detect, kept `visible=False` (see
+    `AddInstance.fill_missing_nodes`). Counting only non-NaN coordinates made a
+    12/15 prediction read as 15/15 right after conversion.
+    """
+    skeleton = sio.Skeleton(["a", "b", "c"])
+    video = sio.Video.from_filename("fake.mp4")
+
+    pts = np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]])
+    inst = sio.Instance.from_numpy(pts, skeleton=skeleton)
+    # Node "c" is positioned but hidden, exactly like a filled-in missing node.
+    inst.points[2]["visible"] = False
+
+    lf = sio.LabeledFrame(video=video, frame_idx=0, instances=[inst])
+    model = LabeledFrameTableModel(items=lf)
+
+    assert model._data[0]["points"] == "2/3"
+
+
+def test_labeled_frame_points_column_stable_across_conversion(
+    qtbot, centered_pair_predictions
+):
+    """Converting a prediction to a user instance must not change the count."""
+    from sleap.gui.app import MainWindow
+
+    labels = centered_pair_predictions
+    skeleton = labels.skeleton
+    n_nodes = len(skeleton.nodes)
+
+    lf = labels.labeled_frames[13]
+    pred_inst = lf.instances[1]
+
+    # Undetected nodes come back from the model as NaN.
+    n_missing = int(np.isnan(pred_inst.points["xy"]).any(axis=1).sum())
+    assert n_missing > 0
+    expected = f"{n_nodes - n_missing}/{n_nodes}"
+
+    model = LabeledFrameTableModel(items=lf)
+    pred_row = list(get_instances_to_show(lf)).index(pred_inst)
+    assert model._data[pred_row]["points"] == expected
+
+    # Double click the prediction to convert it to a user instance.
+    main_window = MainWindow(labels=labels)
+    main_window.commands.state["labeled_frame"] = lf
+    main_window.commands.state["frame_idx"] = lf.frame_idx
+    main_window.commands.state["skeleton"] = skeleton
+    main_window.commands.state["video"] = labels.videos[0]
+    main_window._handle_instance_double_click(instance=pred_inst)
+
+    user_inst = [
+        inst
+        for inst in lf.instances
+        if getattr(inst, "from_predicted", None) is not None
+    ][0]
+    # The missing nodes now have real coordinates, just hidden.
+    assert not np.isnan(user_inst.points["xy"]).any()
+    assert int((~user_inst.points["visible"]).sum()) == n_missing
+
+    model = LabeledFrameTableModel(items=lf)
+    user_row = list(get_instances_to_show(lf)).index(user_inst)
+    assert model._data[user_row]["points"] == expected
+
+
+def test_suggestions_table_labeled_column_negative_frame(qtbot):
+    """A suggested negative frame shows as "negative" in the labeled column."""
+    from sleap.gui.commands import CommandContext
+
+    video = sio.Video(filename="test.mp4")
+    skeleton = sio.Skeleton(["A"])
+    user_lf = sio.LabeledFrame(
+        video=video,
+        frame_idx=0,
+        instances=[sio.Instance.from_numpy([[1.0, 2.0]], skeleton=skeleton)],
+    )
+    negative_lf = sio.LabeledFrame(video=video, frame_idx=1, is_negative=True)
+    labels = sio.Labels(
+        labeled_frames=[user_lf, negative_lf], videos=[video], skeletons=[skeleton]
+    )
+    suggestions = [sio.SuggestionFrame(video, i) for i in (0, 1, 2)]
+    labels.suggestions = suggestions
+
+    model = SuggestionsTableModel(context=CommandContext.from_labels(labels))
+    labeled = [model.item_to_data(None, s)["labeled"] for s in suggestions]
+    assert labeled == ["1", "negative", ""]

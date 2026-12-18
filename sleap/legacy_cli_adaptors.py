@@ -361,7 +361,9 @@ def frame_list(frame_str: str) -> Optional[List[int]]:
     help=(
         "List of frames to predict when running on a video. Can be specified as a "
         "comma separated list (e.g. 1,2,3) or a range separated by hyphen (e.g., 1-3, "
-        "for 1,2,3). If not provided, defaults to predicting on the entire video."
+        "for 1,2,3). Frame numbers are 0-based, so the first frame is 0 (the GUI "
+        "displays frame numbers starting at 1). If not provided, defaults to "
+        "predicting on the entire video."
     ),
 )
 @click.option(
@@ -693,8 +695,6 @@ def track_command(
 
         if models is not None:
             kwargs["model_paths"] = models
-        if frames is not None:
-            kwargs["frames"] = frames
         if only_labeled_frames is not None and only_labeled_frames:
             kwargs["only_labeled_frames"] = True
         if only_suggested_frames is not None and only_suggested_frames:

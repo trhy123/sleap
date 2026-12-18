@@ -1,6 +1,6 @@
 # SLEAP-MOD 单卡训练
 
-这个开发分支基于 SLEAP 1.6.5。已测试的组合是 Windows、Python 3.12、sleap-nn 0.3.4、sleap-io 0.9.3 和 PyTorch 2.11.0+cu128。训练加速依赖 sleap-nn 0.3.4 的数据集接口。升级后端前请重新验证。
+这个开发分支基于 SLEAP 1.6.6。已测试的组合是 Windows、Python 3.12、sleap-nn 0.3.4、sleap-io 0.9.3 和 PyTorch 2.11.0+cu128。训练加速依赖 sleap-nn 0.3.4 的数据集接口。升级后端前请重新验证。
 
 ## 启动与训练
 

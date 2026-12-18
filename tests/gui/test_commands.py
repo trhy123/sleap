@@ -24,7 +24,9 @@ from sleap.gui.commands import (
     ExportAnalysisFile,
     ExportDatasetWithImages,
     ExportFullPackage,
+    ExportPackageThread,
     ExportVideoClip,
+    GenerateSuggestions,
     GenerateSuggestionsThread,
     ImportDeepLabCutFolder,
     NewEdge,
@@ -1474,6 +1476,49 @@ def test_exportLabelsPackage(export_extension, centered_pair_labels: Labels, tmp
     assert_loaded_package_similar(path_to_pkg, sugg=True, pred=True)
 
 
+def test_ExportPackageThread_progress_callback(
+    qtbot, centered_pair_labels: Labels, tmpdir
+):
+    """Regression test for #2854.
+
+    sleap-io >= 0.9.0 calls `save_slp`'s `progress_callback` with three
+    positional args `(current, total, phase)` where `phase` is "embed" or
+    "write" (sleap-io PR #543). `ExportPackageThread.run`'s `on_progress`
+    callback must accept the extra `phase` argument, otherwise embedding a
+    package raises `TypeError: on_progress() takes 2 positional arguments but 3
+    were given`. This test runs the real embed path (not the `verbose=False`
+    shortcut that skips the callback) to catch future signature drift.
+    """
+    out_path = Path(tmpdir, "test_export_progress.pkg.slp")
+
+    thread = ExportPackageThread(
+        labels=centered_pair_labels,
+        filename=out_path.as_posix(),
+        embed_option="user",
+    )
+
+    progress_events: List[tuple] = []
+    finished_files: List[str] = []
+    errors: List[str] = []
+
+    thread.progress.connect(
+        lambda current, total: progress_events.append((current, total))
+    )
+    thread.finished.connect(lambda fname: finished_files.append(fname))
+    thread.error.connect(lambda msg: errors.append(msg))
+
+    # Run synchronously in the current thread so the direct signal connections
+    # fire before we make assertions (no event loop needed).
+    thread.run()
+
+    # The callback must not have blown up on the 3-arg invocation.
+    assert errors == [], f"Export errored: {errors}"
+    assert finished_files == [out_path.as_posix()]
+    assert out_path.exists()
+    # sleap-io reports progress during the "embed" and "write" phases.
+    assert len(progress_events) > 0
+
+
 def test_newInstance(qtbot, centered_pair_predictions: Labels):
     # Get the data
     labels = centered_pair_predictions
@@ -1965,6 +2010,77 @@ class TestGenerateSuggestionsThread:
         assert isinstance(error_msg, str)
         assert len(error_msg) > 0
 
+    def test_thread_emits_progress_per_video(self, qtbot, centered_pair_labels):
+        """Thread should relay per-video progress as (n_done, n_total)."""
+        labels = centered_pair_labels
+        params = {
+            "method": "sample",
+            "target": "all videos",
+            "videos": labels.videos,
+            "per_video": 5,
+            "sampling_method": "random",
+        }
+
+        worker = GenerateSuggestionsThread(labels=labels, params=params)
+        progress = []
+        worker.progress.connect(
+            lambda n_done, n_total: progress.append((n_done, n_total))
+        )
+
+        with qtbot.waitSignal(worker.finished, timeout=10000):
+            worker.start()
+
+        n_videos = len(labels.videos)
+        assert progress == [(i, n_videos) for i in range(1, n_videos + 1)]
+
+    def test_generate_suggestions_updates_progress_dialog(
+        self, qtbot, centered_pair_labels, monkeypatch
+    ):
+        """The dialog should become determinate and track completed videos."""
+        labels = centered_pair_labels
+        n_videos = len(labels.videos)
+
+        recorded = {"maximum": [], "value": [], "label": []}
+
+        class FakeProgressDialog:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def setMaximum(self, value):
+                recorded["maximum"].append(value)
+
+            def setValue(self, value):
+                recorded["value"].append(value)
+
+            def setLabelText(self, text):
+                recorded["label"].append(text)
+
+            def __getattr__(self, name):
+                return lambda *args, **kwargs: None
+
+        monkeypatch.setattr(
+            QtWidgets, "QProgressDialog", FakeProgressDialog, raising=True
+        )
+
+        context = CommandContext.from_labels(labels)
+        context.state["video"] = labels.videos[0]
+        GenerateSuggestions.do_action(
+            context,
+            {
+                "method": "sample",
+                "target": "all videos",
+                "per_video": 5,
+                "sampling_method": "random",
+            },
+        )
+
+        assert recorded["maximum"] == [n_videos] * n_videos
+        assert recorded["value"] == list(range(1, n_videos + 1))
+        assert recorded["label"][-1] == (
+            f"Generating suggested frames... ({n_videos}/{n_videos} videos)"
+        )
+        assert len(labels.suggestions) > 0
+
     def test_thread_does_not_block_event_loop(self, qtbot, centered_pair_labels):
         """Main event loop should remain responsive while thread is running."""
         labels = centered_pair_labels
@@ -2115,3 +2231,24 @@ def test_AddInstance_clears_negative(qtbot, centered_pair_predictions: Labels):
     context.newInstance()
 
     assert not lf.is_negative
+
+
+def test_GoUserLabeledFrame_stops_on_negative_frames():
+    """Next/previous user-labeled-frame navigation includes negative frames."""
+    from sleap.gui.commands import GoNextUserLabeledFrame, GoPrevUserLabeledFrame
+
+    labels, video, skeleton = _negative_frame_labels()
+    inst = Instance.from_numpy(np.array([[1.0, 2.0]]), skeleton=skeleton)
+    labels.append(LabeledFrame(video=video, frame_idx=10, instances=[inst]))
+    labels.append(LabeledFrame(video=video, frame_idx=20, is_negative=True))
+
+    context = CommandContext.from_labels(labels)
+    context.state["video"] = video
+    context.state["frame_idx"] = 10
+
+    nxt = next(GoNextUserLabeledFrame._get_frame_iterator(context))
+    assert nxt.frame_idx == 20 and nxt.is_negative
+
+    context.state["frame_idx"] = 20
+    prev = next(GoPrevUserLabeledFrame._get_frame_iterator(context))
+    assert prev.frame_idx == 10

@@ -48,6 +48,32 @@ def mock_video_with_backend():
 
 
 @pytest.fixture
+def mock_embedded_video():
+    """Create a mock Video whose images are embedded in a `.pkg.slp`.
+
+    Matches what sleap-io reports for an embedded project: `filename` is the
+    `.pkg.slp` itself and `backend.dataset` names the embedded video.
+    """
+    video = MagicMock(spec=Video)
+    video.filename = "/path/to/train.pkg.slp"
+    video.backend = MagicMock()
+    video.backend.dataset = "video3/video"
+    video.backend.input_format = "channels_last"
+    return video
+
+
+@pytest.fixture
+def mock_image_sequence_video():
+    """Create a mock Video backed by a list of image files."""
+    video = MagicMock(spec=Video)
+    video.filename = ["/path/to/imgs/img0.png", "/path/to/imgs/img1.png"]
+    video.backend = MagicMock()
+    video.backend.dataset = None
+    video.backend.input_format = None
+    return video
+
+
+@pytest.fixture
 def mock_labels(mock_video):
     """Create a mock Labels object."""
     labels = MagicMock(spec=Labels)
@@ -64,7 +90,7 @@ class TestVideoItemForInferenceCLI:
     """Tests for VideoItemForInference CLI argument construction."""
 
     def test_basic_cli_args(self, mock_video):
-        """Basic CLI args should include data path and frames."""
+        """Basic CLI args should include the project data path, index and frames."""
         item = VideoItemForInference(
             video=mock_video,
             frames=[0, 1, 2, 3, 4],
@@ -75,14 +101,22 @@ class TestVideoItemForInferenceCLI:
         cli_args = item.cli_args
 
         assert "--data_path" in cli_args
-        assert "/path/to/labels.slp" in cli_args
+        data_idx = cli_args.index("--data_path") + 1
+        assert cli_args[data_idx] == "/path/to/labels.slp"
+        assert cli_args[cli_args.index("--video_index") + 1] == "0"
         assert "--frames" in cli_args
         # Frames should be comma-separated
         frames_idx = cli_args.index("--frames") + 1
         assert cli_args[frames_idx] == "0,1,2,3,4"
 
-    def test_cli_args_with_video_index(self, mock_video):
-        """CLI args should include video index when labels_path is provided."""
+    def test_cli_args_target_project_and_video_index(self, mock_video):
+        """A video in a saved project runs on the project + --video_index.
+
+        Since sleap-nn 0.3.4 (sleap-nn#762), `.slp` + `--video_index` predicts on any
+        frame of the video, filtered by the project's annotations. That's the only
+        way sleap-nn can honor "skip user labeled frames" (#2875) and retrack
+        (tracking-only); a bare video file has no annotations.
+        """
         item = VideoItemForInference(
             video=mock_video,
             frames=[0, 1, 2],
@@ -92,9 +126,96 @@ class TestVideoItemForInferenceCLI:
 
         cli_args = item.cli_args
 
+        assert cli_args[cli_args.index("--data_path") + 1] == "/path/to/labels.slp"
+        assert cli_args[cli_args.index("--video_index") + 1] == "2"
+        assert "/path/to/video.mp4" not in cli_args
+
+    def test_entire_video_range_keeps_full_frame_range(self, mock_video):
+        """Entire-video mode sends the full range with the project + video index.
+
+        sleap-nn 0.3.4 reads every requested index of the video for `.slp` +
+        `--video_index`, so the range isn't capped at the frames already labeled in
+        the project (the bug #2848 worked around by sending the video file).
+        """
+        # "Entire video" encodes the full range as [0, -num_frames] (see
+        # `MainWindow._get_frame_selection`); 1500 frames requested here.
+        item = VideoItemForInference(
+            video=mock_video,
+            frames=[0, -1500],
+            labels_path="/path/to/labels.slp",
+            video_idx=0,
+        )
+
+        cli_args = item.cli_args
+
+        assert cli_args[cli_args.index("--data_path") + 1] == "/path/to/labels.slp"
+        assert cli_args[cli_args.index("--video_index") + 1] == "0"
+        assert cli_args[cli_args.index("--frames") + 1] == "0,-1499"
+
+    def test_embedded_pkg_slp_keeps_labels_path_and_video_index(
+        self, mock_embedded_video
+    ):
+        """An embedded `.pkg.slp` video must stay on the project + --video_index.
+
+        There is no separate video file for an embedded video -- `video.filename` is
+        the `.pkg.slp` itself -- so pointing `--data_path` at it would hand sleap-nn a
+        `.slp` with no `--video_index`, running unscoped across every video in the
+        project. The frames that exist for an embedded video are exactly the ones
+        stored in the project, so `LabelsProvider` is the right source here.
+        """
+        item = VideoItemForInference(
+            video=mock_embedded_video,
+            frames=[0, -80],
+            labels_path="/path/to/train.pkg.slp",
+            video_idx=3,
+        )
+
+        assert item.uses_labels_path
+        assert item.path == "/path/to/train.pkg.slp"
+
+        cli_args = item.cli_args
+        data_idx = cli_args.index("--data_path") + 1
+        assert cli_args[data_idx] == "/path/to/train.pkg.slp"
         assert "--video_index" in cli_args
-        idx_pos = cli_args.index("--video_index") + 1
-        assert cli_args[idx_pos] == "2"
+        assert cli_args[cli_args.index("--video_index") + 1] == "3"
+
+    def test_image_sequence_video_keeps_labels_path(self, mock_image_sequence_video):
+        """A video backed by a list of images must stay on the project path.
+
+        `Video.filename` is a list for image-sequence backends, which cannot be
+        expressed as a single `--data_path` (and would be stringified into a Python
+        list repr on the command line).
+        """
+        item = VideoItemForInference(
+            video=mock_image_sequence_video,
+            frames=[0, -2],
+            labels_path="/path/to/labels.slp",
+            video_idx=1,
+        )
+
+        assert item.uses_labels_path
+        assert item.path == "/path/to/labels.slp"
+
+        cli_args = item.cli_args
+        data_idx = cli_args.index("--data_path") + 1
+        assert cli_args[data_idx] == "/path/to/labels.slp"
+        assert "[" not in cli_args[data_idx]
+        assert "--video_index" in cli_args
+
+    def test_absolute_path_not_applied_to_list_filename(
+        self, mock_image_sequence_video
+    ):
+        """use_absolute_path must not try to abspath() a list of image paths."""
+        item = VideoItemForInference(
+            video=mock_image_sequence_video,
+            frames=[0, -2],
+            labels_path="/path/to/labels.slp",
+            video_idx=0,
+            use_absolute_path=True,
+        )
+
+        # Would raise TypeError if abspath() were handed the list.
+        assert item.path == "/path/to/labels.slp"
 
     def test_cli_args_with_hdf5_backend(self, mock_video_with_backend):
         """CLI args should include video_dataset and video_input_format for HDF5."""
@@ -115,6 +236,34 @@ class TestVideoItemForInferenceCLI:
         format_idx = cli_args.index("--video_input_format") + 1
         assert cli_args[format_idx] == "channels_last"
 
+    def test_cli_args_dont_read_undecodable_video(self):
+        """Building args must not read the video (via `len(backend)`).
+
+        sleap-io reads frame 0 to compute a backend's length, which raises for a
+        video it can't decode. sleap-nn reports that clearly itself, so the GUI must
+        hand it the command rather than crash first.
+        """
+
+        class UndecodableBackend:
+            dataset = None
+            input_format = None
+
+            def __len__(self):
+                raise IndexError("Failed to read frame index 0.")
+
+        video = MagicMock(spec=Video)
+        video.filename = "/path/to/broken.mp4"
+        video.backend = UndecodableBackend()
+
+        item = VideoItemForInference(
+            video=video, frames=[0, -10], labels_path="/path/to/labels.slp"
+        )
+
+        cli_args = item.cli_args
+
+        assert cli_args[cli_args.index("--data_path") + 1] == "/path/to/labels.slp"
+        assert "--video_dataset" not in cli_args
+
     def test_cli_args_frame_range(self, mock_video):
         """CLI args should handle frame ranges (negative end marker)."""
         # Negative values indicate range endpoints
@@ -132,8 +281,58 @@ class TestVideoItemForInferenceCLI:
         # -100 becomes -99 (endpoint adjustment)
         assert "-99" in cli_args[frames_idx]
 
+    def test_remote_url_video_not_mangled_by_absolute_path(self):
+        """A remote video URL must pass through verbatim.
+
+        `os.path.abspath()` would rewrite `https://h/v.mp4` into
+        `<cwd>/https:/h/v.mp4`. sleap-nn passes URL data paths through as-is.
+        """
+        video = MagicMock(spec=Video)
+        video.filename = "https://host/videos/vid.mp4"
+        video.backend = MagicMock()
+        video.backend.dataset = None
+        video.backend.input_format = None
+
+        item = VideoItemForInference(
+            video=video,
+            frames=[0, -100],
+            labels_path=None,
+            video_idx=0,
+            use_absolute_path=True,
+        )
+
+        assert not item.uses_labels_path
+        assert item.path == "https://host/videos/vid.mp4"
+
+    def test_no_labels_path_still_uses_video(self, mock_video):
+        """An empty labels_path must not be used as the data path."""
+        for labels_path in (None, ""):
+            item = VideoItemForInference(
+                video=mock_video,
+                frames=[0],
+                labels_path=labels_path,
+                video_idx=0,
+            )
+            assert not item.uses_labels_path
+            assert item.path == mock_video.filename
+
+    def test_no_frames_omits_frames_arg(self, mock_video):
+        """frames=None means all frames, which is `--frames` omitted, not a crash."""
+        item = VideoItemForInference(
+            video=mock_video,
+            frames=None,
+            labels_path="/path/to/labels.slp",
+            video_idx=0,
+        )
+
+        cli_args = item.cli_args  # Used to raise TypeError.
+
+        assert "--frames" not in cli_args
+        data_idx = cli_args.index("--data_path") + 1
+        assert cli_args[data_idx] == "/path/to/labels.slp"
+
     def test_path_property_with_labels(self, mock_video):
-        """path property should return labels_path when provided."""
+        """path property should return the project path when there is one."""
         item = VideoItemForInference(
             video=mock_video,
             frames=[0],
@@ -190,6 +389,20 @@ class TestDatasetItemForInferenceCLI:
         assert "--only_suggested_frames" in cli_args
         assert "--only_labeled_frames" not in cli_args
 
+    def test_predicted_frames_cli_args(self):
+        """Predicted frames should add --only_predicted_frames."""
+        item = DatasetItemForInference(
+            labels_path="/path/to/labels.slp",
+            frame_filter="predicted",
+        )
+
+        cli_args = item.cli_args
+
+        assert "--data_path" in cli_args
+        assert "--only_predicted_frames" in cli_args
+        assert "--only_labeled_frames" not in cli_args
+        assert "--only_suggested_frames" not in cli_args
+
     def test_path_property(self):
         """path property should return labels_path."""
         item = DatasetItemForInference(
@@ -235,6 +448,20 @@ class TestItemsForInference:
         assert len(items) == 1
         assert items.total_frame_count == 5
         assert isinstance(items.items[0], VideoItemForInference)
+
+    def test_from_video_frames_dict_targets_project(self, mock_video, mock_labels):
+        """Frame-range items run on the project .slp, scoped by --video_index."""
+        items = ItemsForInference.from_video_frames_dict(
+            video_frames_dict={mock_video: [0, -2560]},
+            total_frame_count=2560,
+            labels=mock_labels,
+            labels_path="/path/to/labels.slp",
+        )
+
+        item = items.items[0]
+        assert item.path == "/path/to/labels.slp"
+        assert item.video_idx == 0
+        assert item.cli_args[item.cli_args.index("--video_index") + 1] == "0"
 
     def test_from_video_frames_dict_multiple_videos(self, mock_labels):
         """from_video_frames_dict should handle multiple videos."""
@@ -308,6 +535,41 @@ class TestInferenceTaskCLI:
             video_idx=0,
         )
 
+    def test_tracking_only_targets_labels_path(self, mock_labels, video_item):
+        """With no models (tracking-only), the project .slp is the data path.
+
+        sleap-nn rejects a video `--data_path` for tracking-only ("Tracking-only mode
+        requires --data_path to be a .slp file"): it retracks the project's
+        predictions.
+        """
+        task = InferenceTask(
+            trained_job_paths=[],
+            inference_params={},
+            labels=mock_labels,
+            labels_filename="/path/to/labels.slp",
+        )
+
+        cli_args, _ = task.make_predict_cli_call(video_item, output_path="/tmp/o.slp")
+
+        assert "--model_paths" not in cli_args
+        assert cli_args[cli_args.index("--data_path") + 1] == "/path/to/labels.slp"
+        assert cli_args[cli_args.index("--video_index") + 1] == "0"
+
+    def test_exclude_user_labeled_goes_with_project(self, mock_labels, video_item):
+        """Skip-user-labeled is sent with the project, which has the annotations."""
+        task = InferenceTask(
+            trained_job_paths=["/path/to/model"],
+            inference_params={"_exclude_user_labeled": True},
+            labels=mock_labels,
+            labels_filename="/path/to/labels.slp",
+        )
+
+        cli_args, _ = task.make_predict_cli_call(video_item, output_path="/tmp/o.slp")
+
+        assert "--exclude_user_labeled" in cli_args
+        assert cli_args[cli_args.index("--data_path") + 1] == "/path/to/labels.slp"
+        assert "--video_index" in cli_args
+
     def test_basic_cli_call(self, inference_task, video_item):
         """Basic CLI call should include sleap track and model paths."""
         cli_args, output_path = inference_task.make_predict_cli_call(
@@ -357,6 +619,28 @@ class TestInferenceTaskCLI:
         )
 
         assert "--max_instances" not in cli_args
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+    def test_accelerator_sent_as_device(self, inference_task, video_item, device):
+        """The Accelerator dropdown is passed to sleap-nn as --device."""
+        inference_task.inference_params["trainer_config.trainer_accelerator"] = device
+
+        cli_args, _ = inference_task.make_predict_cli_call(
+            video_item, output_path="/tmp/out.slp"
+        )
+
+        assert cli_args[cli_args.index("--device") + 1] == device
+
+    @pytest.mark.parametrize("device", ["auto", None])
+    def test_auto_accelerator_omits_device(self, inference_task, video_item, device):
+        """ "auto" (or no choice) leaves --device at sleap-nn's own "auto"."""
+        inference_task.inference_params["trainer_config.trainer_accelerator"] = device
+
+        cli_args, _ = inference_task.make_predict_cli_call(
+            video_item, output_path="/tmp/out.slp"
+        )
+
+        assert "--device" not in cli_args
 
 
 # =============================================================================
@@ -496,17 +780,18 @@ class TestTrackerCLI:
         assert cli_args[count_idx] == "5"
 
     def test_similarity_oks_cli(self, inference_task_with_tracker, video_item):
-        """similarity=oks should add --features keypoints and --scoring_method oks."""
+        """similarity=oks leaves --features/--scoring_method to sleap-nn.
+
+        sleap-nn defaults them to keypoints/oks, and only switches single-node
+        skeletons to centroid distance when they are not given explicitly.
+        """
         cli_args, _ = inference_task_with_tracker.make_predict_cli_call(
             video_item, output_path="/tmp/out.slp"
         )
 
-        assert "--features" in cli_args
-        feat_idx = cli_args.index("--features") + 1
-        assert cli_args[feat_idx] == "keypoints"
-        assert "--scoring_method" in cli_args
-        score_idx = cli_args.index("--scoring_method") + 1
-        assert cli_args[score_idx] == "oks"
+        assert "--tracking" in cli_args
+        assert "--features" not in cli_args
+        assert "--scoring_method" not in cli_args
 
     def test_similarity_centroids_cli(self, mock_labels, video_item):
         """similarity=centroids should add correct args."""
@@ -607,12 +892,37 @@ class TestTrackerCLI:
 
         cli_args, _ = task.make_predict_cli_call(video_item, output_path="/tmp/out.slp")
 
-        assert "--features" in cli_args
-        feat_idx = cli_args.index("--features") + 1
-        assert cli_args[feat_idx] == "keypoints"
-        assert "--scoring_method" in cli_args
-        score_idx = cli_args.index("--scoring_method") + 1
-        assert cli_args[score_idx] == "oks"
+        assert "--tracking" in cli_args
+        assert "--features" not in cli_args
+        assert "--scoring_method" not in cli_args
+
+    @pytest.mark.parametrize("robust", [1.0, None])
+    def test_use_max_sends_max_reduction(self, mock_labels, video_item, robust):
+        """ "Use max (non-robust)" must send --scoring_reduction max.
+
+        sleap-nn's default reduction is "mean", so omitting it would silently score
+        against the mean of a track's recent instances instead of the best one.
+        """
+        task = InferenceTask(
+            trained_job_paths=["/path/to/model"],
+            inference_params={
+                "tracking.tracker": "flow",
+                "tracking.match": "greedy",
+                "tracking.track_window": 5,
+                "tracking.max_tracks": None,
+                "tracking.post_connect_single_breaks": 0,
+                "tracking.robust": robust,
+                "tracking.similarity": "oks",
+            },
+            labels=mock_labels,
+            labels_filename="/path/to/labels.slp",
+        )
+
+        cli_args, _ = task.make_predict_cli_call(video_item, output_path="/tmp/out.slp")
+
+        red_idx = cli_args.index("--scoring_reduction") + 1
+        assert cli_args[red_idx] == "max"
+        assert "--robust_best_instance" not in cli_args
 
     def test_robust_quantile_cli(self, mock_labels, video_item):
         """robust != 1.0 should add robust quantile args."""
@@ -975,6 +1285,96 @@ class TestOutputPathGeneration:
         assert "predictions" in output_path
         assert ".predictions.slp" in output_path
 
+    def test_auto_output_path_named_after_video(self, mock_labels, video_item):
+        """Auto-generated output path should be named after the video, once.
+
+        The video name used to be added as a *prefix* to the `.slp` basename
+        (`video.mp4_labels.slp....`) because `--data_path` was the project `.slp`.
+        Now that `--data_path` is the video itself, the basename carries the video
+        name directly -- so it must neither be duplicated nor lost.
+        """
+        task = InferenceTask(
+            trained_job_paths=["/path/to/model"],
+            inference_params={},
+            labels=mock_labels,
+            labels_filename="/tmp/test_labels.slp",
+        )
+
+        with patch("sleap.gui.learning.runners.os.makedirs"):
+            _, output_path = task.make_predict_cli_call(video_item)
+
+        name = Path(output_path).name
+        assert name.startswith("video.mp4.")
+        assert name.endswith(".predictions.slp")
+        assert name.count("video.mp4") == 1
+        assert "video_None" not in name
+        assert "test_labels.slp" not in name
+        # Predictions still land in a `predictions` dir next to the project file.
+        assert Path(output_path).parent.as_posix() == "/tmp/predictions"
+
+    def test_auto_output_path_without_labels_filename_uses_video_dir(
+        self, mock_labels, video_item
+    ):
+        """With no project filename, predictions land next to the video."""
+        task = InferenceTask(
+            trained_job_paths=["/path/to/model"],
+            inference_params={},
+            labels=mock_labels,
+            labels_filename=None,
+        )
+
+        _, output_path = task.make_predict_cli_call(video_item)
+
+        assert Path(output_path).parent.as_posix() == "/path/to"
+        assert Path(output_path).name.startswith("video.mp4.")
+
+    def test_auto_output_path_disambiguates_embedded_videos(
+        self, mock_labels, mock_embedded_video
+    ):
+        """Embedded videos share one filename, so the index must disambiguate.
+
+        Every video in a `.pkg.slp` reports the same `filename` (the project file), so
+        per-video runs would otherwise collide on a single output path.
+        """
+        task = InferenceTask(
+            trained_job_paths=["/path/to/model"],
+            inference_params={},
+            labels=mock_labels,
+            labels_filename="/tmp/train.pkg.slp",
+        )
+        item = VideoItemForInference(
+            video=mock_embedded_video,
+            frames=[0, -80],
+            labels_path="/tmp/train.pkg.slp",
+            video_idx=3,
+        )
+
+        with patch("sleap.gui.learning.runners.os.makedirs"):
+            _, output_path = task.make_predict_cli_call(item)
+
+        name = Path(output_path).name
+        assert name.startswith("video3_train.pkg.slp.")
+        assert name.endswith(".predictions.slp")
+
+    def test_auto_output_path_for_dataset_item_unchanged(self, mock_labels):
+        """Annotation-status items should still be named after the project .slp."""
+        task = InferenceTask(
+            trained_job_paths=["/path/to/model"],
+            inference_params={},
+            labels=mock_labels,
+            labels_filename="/tmp/test_labels.slp",
+        )
+        item = DatasetItemForInference(
+            labels_path="/tmp/test_labels.slp", frame_filter="user"
+        )
+
+        with patch("sleap.gui.learning.runners.os.makedirs"):
+            _, output_path = task.make_predict_cli_call(item)
+
+        name = Path(output_path).name
+        assert name.startswith("test_labels.slp.")
+        assert name.endswith(".predictions.slp")
+
 
 # =============================================================================
 # Full CLI Integration Tests
@@ -1048,11 +1448,9 @@ class TestFullCLIIntegration:
         assert "--post_connect_single_breaks" in cli_args
         assert "--tracking_target_instance_count" in cli_args
 
-        # Check similarity
-        assert "--features" in cli_args
-        assert "keypoints" in cli_args
-        assert "--scoring_method" in cli_args
-        assert "oks" in cli_args
+        # Check similarity (oks is sleap-nn's default, so it is left unset)
+        assert "--features" not in cli_args
+        assert "--scoring_method" not in cli_args
 
         # Check robust
         assert "--scoring_reduction" in cli_args

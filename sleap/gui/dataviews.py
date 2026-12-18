@@ -15,6 +15,7 @@ as is. For example::
 
 """
 
+import logging
 import os
 from operator import itemgetter
 from pathlib import Path
@@ -41,6 +42,8 @@ from sleap_io.io.video_reading import VideoBackend
 from sleap.sleap_io_adaptors.skeleton_utils import get_symmetry_node
 from sleap.sleap_io_adaptors.instance_utils import get_nodes_from_instance
 from sleap.sleap_io_adaptors.lf_labels_utils import get_instances_to_show
+
+logger = logging.getLogger(__name__)
 
 
 class GenericTableModel(QtCore.QAbstractTableModel):
@@ -112,7 +115,11 @@ class GenericTableModel(QtCore.QAbstractTableModel):
             if hasattr(self, "item_to_data"):
                 self._data = []
                 for item in item_list:
-                    item_data = self.item_to_data(obj, item)
+                    try:
+                        item_data = self.item_to_data(obj, item)
+                    except Exception as e:
+                        logger.warning("Skipping unreadable item in table: %s", e)
+                        continue
                     item_data["_original_item"] = item
                     self._data.append(item_data)
             else:
@@ -399,6 +406,21 @@ class GenericTableView(QtWidgets.QTableView):
             return None
         return self.model().original_items[idx.row()]
 
+    def getSelectedRowItems(self) -> List[Any]:
+        """Return the items for every selected row, in display order.
+
+        Rows are resolved to items through `original_items`, which follows the
+        table's current sort order, so a caller never has to map view rows back
+        onto the underlying list itself.
+
+        Returns:
+            The selected items. A single-selection table returns at most one;
+            an empty selection returns an empty list.
+        """
+        items = self.model().original_items
+        rows = sorted({index.row() for index in self.selectedIndexes()})
+        return [items[row] for row in rows if 0 <= row < len(items)]
+
 
 class InstancesTableView(GenericTableView):
     """Instances table with shift/ctrl multi-select for Merge Instance.
@@ -659,8 +681,10 @@ class LabeledFrameTableModel(GenericTableModel):
         if pts is not None and getattr(pts, "dtype", None) is not None:
             names = pts.dtype.names or ()
             if "score" in names and "xy" in names:
-                # Visibility = non-NaN xy (matches sleap-nn's filter definition
-                # and the "Points" column above).
+                # Visibility = non-NaN xy (matches sleap-nn's filter
+                # definition). Only predicted points carry scores, and there
+                # NaN xy and visible=False coincide, so this agrees with the
+                # "Points" column above.
                 visible = ~np.isnan(pts["xy"]).any(axis=1)
                 visible_scores = pts["score"][visible]
                 visible_scores = visible_scores[~np.isnan(visible_scores)]
@@ -910,11 +934,17 @@ class SuggestionsTableModel(GenericTableModel):
         item_dict["video"] = video_string
         item_dict["frame"] = int(item.frame_idx) + 1  # start at frame 1 rather than 0
 
-        # show how many labeled instances are in this frame
+        # show how many labeled instances are in this frame, or "negative" for a
+        # frame the user marked as negative (labeled, but with no instances)
         lf = labels.find(item.video, item.frame_idx)
         lf = lf[0] if lf else None
         val = 0 if lf is None else len(lf.user_instances)
-        val = str(val) if val > 0 else ""
+        if val > 0:
+            val = str(val)
+        elif lf is not None and lf.is_negative:
+            val = "negative"
+        else:
+            val = ""
         item_dict["labeled"] = val
 
         # calculate score for frame
