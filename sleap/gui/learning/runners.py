@@ -12,7 +12,6 @@ import shlex
 import subprocess
 import tempfile
 import time
-import shutil
 import yaml
 from pathlib import Path
 from datetime import datetime
@@ -1166,6 +1165,13 @@ def run_gui_training(
                 job,
                 base_run_name=base_run_name,
             )
+            # A cancelled job or the checkpoint being resumed may already
+            # occupy this name. Keep every previously completed checkpoint.
+            suffix = 1
+            original = run_path
+            while Path(run_path).exists():
+                run_path = f"{original}.{suffix}"
+                suffix += 1
             job.trainer_config.run_name = Path(run_path).name
             job.trainer_config.ckpt_dir = Path(run_path).parent.as_posix()
 
@@ -1214,17 +1220,16 @@ def run_gui_training(
             elif ret == "canceled":
                 if gui:
                     win.close()
-                print("Deleting canceled run data:", trained_job_path)
-                shutil.rmtree(trained_job_path, ignore_errors=True)
+                print("Keeping canceled run and completed checkpoints:", trained_job_path)
                 trained_job_paths[model_type] = None
                 break
             else:
                 if gui:
                     win.close()
+                    log = Path(run_path) / "mod-training.log"
+                    details = f"See {log}" if log.is_file() else "See the terminal for details."
                     QtWidgets.QMessageBox(
-                        text=f"An error occurred while training {str(model_type)}. "
-                        "Your command line terminal may have more information about "
-                        "the error."
+                        text=f"An error occurred while training {model_type}. {details}"
                     ).exec_()
                 trained_job_paths[model_type] = None
                 break  # Don't continue to next model if this one failed
@@ -1371,9 +1376,30 @@ def train_subprocess(
                 f"{temp_dir}",
             ]
 
-            # Run training in a subprocess.
-            print(cli_args)
-            proc = subprocess.Popen(cli_args)
+            gpu_cache = inference_params.get("gui.cuda_cache", False)
+            limit = inference_params.get("gui.cpu_limit", 0)
+            if gpu_cache or limit or cfg.trainer_config.resume_ckpt_path:
+                cli_args = [
+                    sys.executable,
+                    "-m",
+                    "sleap.mod_train",
+                    str(Path(temp_dir) / f"{cfg_file_name}.yaml"),
+                    "--cpu-limit",
+                    str(limit),
+                ]
+                if gpu_cache:
+                    cli_args.append("--cuda-cache")
+                Path(run_path).mkdir(parents=True, exist_ok=False)
+                log_path = Path(run_path) / "mod-training.log"
+                with log_path.open("w", encoding="utf-8") as log:
+                    proc = subprocess.Popen(
+                        cli_args,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        env={**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
+                    )
+            else:
+                proc = subprocess.Popen(cli_args)
 
             # Wait till training is done, calling a callback if given.
             while proc.poll() is None:
@@ -1382,6 +1408,7 @@ def train_subprocess(
                     if ret == "cancel":
                         print("Canceling training...")
                         kill_process(proc.pid)
+                        proc.wait()
                         print(f"Killed PID: {proc.pid}")
                         return run_path, "canceled"
                 time.sleep(0.1)

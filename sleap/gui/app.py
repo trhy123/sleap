@@ -174,6 +174,8 @@ class MainWindow(QMainWindow):
                 of stored preferences.
         """
         super(MainWindow, self).__init__(*args, **kwargs)
+        if os.environ.get("SLEAP_MOD"):
+            super().setWindowTitle(QApplication.applicationName())
         self.setAcceptDrops(True)
 
         self.state = GuiState()
@@ -275,7 +277,7 @@ class MainWindow(QMainWindow):
         """Sets window title (if value is not None)."""
         if value is not None:
             super(MainWindow, self).setWindowTitle(
-                f"{value} - SLEAP v{sleap.version.__version__}"
+                f"{value} - {QApplication.applicationName()}"
             )
 
     def event(self, e: QEvent) -> bool:
@@ -2261,7 +2263,8 @@ def create_app():
     """Creates Qt application."""
 
     app = QApplication([])
-    app.setApplicationName(f"SLEAP v{sleap.version.__version__}")
+    name = "SLEAP-MOD" if os.environ.get("SLEAP_MOD") else "SLEAP"
+    app.setApplicationName(f"{name} v{sleap.version.__version__}")
     app.setWindowIcon(QtGui.QIcon(sleap.util.get_package_file("gui/icon.png")))
 
     return app

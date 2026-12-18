@@ -14,6 +14,8 @@ Layout sections:
 """
 
 from dataclasses import dataclass
+import os
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from qtpy.QtCore import Qt, Signal
@@ -927,6 +929,49 @@ class MainTabWidget(QWidget):
 
         row2.addStretch()
         layout.addLayout(row2)
+
+        if self._mode == "training":
+            row = QHBoxLayout()
+            gpu = QCheckBox("GPU preprocessing + automatic VRAM cache")
+            gpu.setToolTip(
+                "Top-down training on CUDA 0. Caches resized frames or expanded "
+                "instance crops once. Uses RAM if VRAM is limited. Unsupported "
+                "augmentations use the standard SLEAP loader. See mod-training.log."
+            )
+            self._fields["gui.cuda_cache"] = gpu
+            row.addWidget(gpu)
+
+            def configure_cuda(enabled):
+                best = self._fields["trainer_config.save_ckpt"]
+                last = self._fields["trainer_config.model_ckpt.save_last"]
+                if enabled:
+                    accelerator.setCurrentText("cuda")
+                    auto_devices.setChecked(False)
+                    devices.setValue(1)
+                    data_pipeline.setCurrentIndex(1)
+                    workers.setValue(0)
+                    best.setChecked(True)
+                    last.setChecked(True)
+                for widget in (
+                    accelerator, auto_devices, devices, data_pipeline, workers, best, last
+                ):
+                    widget.setEnabled(not enabled)
+
+            gpu.toggled.connect(configure_cuda)
+            if sys.platform in ("win32", "linux"):
+                row.addSpacing(20)
+                row.addWidget(QLabel("CPU limit:"))
+                limit = QSpinBox()
+                limit.setRange(0, os.cpu_count() or 1)
+                if os.environ.get("SLEAP_MOD"):
+                    limit.setValue(3)
+                limit.setSpecialValueText("No limit")
+                limit.setSuffix(" logical CPUs")
+                limit.setToolTip("Limits only training and its workers. 0 removes the limit.")
+                self._fields["gui.cpu_limit"] = limit
+                row.addWidget(limit)
+            row.addStretch()
+            layout.addLayout(row)
 
         return group
 

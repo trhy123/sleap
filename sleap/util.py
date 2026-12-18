@@ -319,7 +319,8 @@ def get_config_file(
         The full path to the specified config file.
     """
 
-    desired_path = Path.home() / f".sleap/{sleap_version.__version__}/{shortname}"
+    root = ".sleap-mod" if os.environ.get("SLEAP_MOD") else ".sleap"
+    desired_path = Path.home() / root / sleap_version.__version__ / shortname
 
     # Make sure there's a ~/.sleap/<version>/ directory to store user version of
     # the config file.
