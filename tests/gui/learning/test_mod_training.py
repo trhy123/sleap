@@ -16,10 +16,17 @@ def test_training_fields(qtbot):
     widget = MainTabWidget(mode="training")
     qtbot.addWidget(widget)
     fields = widget._fields
+    assert not fields["gui.ssd_cache"].isEnabled()
+    assert not fields["gui.precision"].isEnabled()
+    fields["gui.ssd_cache"].setText("frames")
     fields["trainer_config.trainer_devices"].setValue(4)
     fields["gui.cuda_cache"].click()
     data = widget.get_form_data()
     assert data["gui.cuda_cache"]
+    assert data["gui.ssd_cache"] == "frames"
+    assert data["gui.precision"] == "32-true"
+    assert fields["gui.precision"].isEnabled()
+    assert fields["gui.ssd_cache"].isEnabled()
     assert data["trainer_config.trainer_accelerator"] == "cuda"
     assert data["trainer_config.trainer_devices"] == 1
     assert not data["_trainer_devices_auto"]

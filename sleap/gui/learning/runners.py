@@ -1428,6 +1428,11 @@ def train_subprocess(
                 ]
                 if gpu_cache:
                     cli_args.append("--cuda-cache")
+                    precision = inference_params.get("gui.precision", "32-true")
+                    cli_args.extend(["--precision", precision])
+                    folder = inference_params.get("gui.ssd_cache")
+                    if folder:
+                        cli_args.extend(["--ssd-cache", folder])
                 Path(run_path).mkdir(parents=True, exist_ok=False)
                 log_path = Path(run_path) / "mod-training.log"
                 with log_path.open("w", encoding="utf-8") as log:

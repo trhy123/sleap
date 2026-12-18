@@ -973,6 +973,28 @@ class MainTabWidget(QWidget):
             row.addStretch()
             layout.addLayout(row)
 
+            options = QHBoxLayout()
+            options.addWidget(QLabel("SSD cache folder:"))
+            folder = QLineEdit(os.environ.get("SLEAP_MOD_CACHE", ""))
+            folder.setPlaceholderText("Leave empty to disable")
+            folder.setToolTip(
+                "Lossless local frames and fixed inputs. Changes to annotations "
+                "invalidate only the affected samples. Resume uses the saved labels."
+            )
+            self._fields["gui.ssd_cache"] = folder
+            options.addWidget(folder, 1)
+            options.addWidget(QLabel("Precision:"))
+            precision = QComboBox()
+            precision.addItem("FP32", "32-true")
+            precision.addItem("BF16 mixed", "bf16-mixed")
+            precision.addItem("FP16 mixed", "16-mixed")
+            self._fields["gui.precision"] = precision
+            options.addWidget(precision)
+            for field in (folder, precision):
+                field.setEnabled(False)
+                gpu.toggled.connect(field.setEnabled)
+            layout.addLayout(options)
+
         return group
 
     def _create_wandb_section(self) -> QGroupBox:

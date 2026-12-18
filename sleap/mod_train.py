@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import psutil
@@ -59,14 +60,43 @@ def resume_config(path, output):
     return cfg
 
 
+@contextmanager
+def full_precision_validation(precision):
+    """Preserve peak detection and NumPy-compatible scores under AMP."""
+    if precision == "32-true":
+        yield
+        return
+    import torch
+    from sleap_nn.training.lightning_modules import (
+        CentroidLightningModule,
+        TopDownCenteredInstanceLightningModule,
+    )
+
+    models = (CentroidLightningModule, TopDownCenteredInstanceLightningModule)
+    original = {model: model.validation_step for model in models}
+    try:
+        for model, step in original.items():
+            model.validation_step = torch.autocast("cuda", enabled=False)(step)
+        yield
+    finally:
+        for model, step in original.items():
+            model.validation_step = step
+
+
 def main():
     """Run one GUI job with optional cached CUDA batches."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("--cpu-limit", type=int, default=0)
     parser.add_argument("--cuda-cache", action="store_true")
+    parser.add_argument("--ssd-cache", type=Path)
+    parser.add_argument(
+        "--precision", choices=("32-true", "bf16-mixed", "16-mixed"), default="32-true"
+    )
     args = parser.parse_args()
     limit_cpu(args.cpu_limit)
+    if args.ssd_cache:
+        os.environ.setdefault("OPENCV_FFMPEG_THREADS", "1")
 
     import torch
     from loguru import logger
@@ -102,7 +132,14 @@ def main():
             "GPU preprocessing requires CUDA. Disable it for CPU training."
         )
 
+    if args.precision == "bf16-mixed" and not torch.cuda.is_bf16_supported():
+        raise RuntimeError("This CUDA device does not support BF16.")
+    # sleap-nn 0.3.4 leaves the Lightning Trainer precision unset.
+    os.environ["PL_TRAINER_PRECISION"] = args.precision
+    logger.info(f"CUDA training precision: {args.precision}")
+
     from sleap.cuda_training import accelerated_loader
+    from sleap.frame_cache import persistent_frames
 
     trainer.trainer_accelerator = "cuda"
     trainer.trainer_devices = 1
@@ -122,7 +159,11 @@ def main():
 
     model_trainer.get_train_val_dataloaders = loaders
     try:
-        run_training(cfg)
+        with (
+            persistent_frames(args.ssd_cache),
+            full_precision_validation(args.precision),
+        ):
+            run_training(cfg)
     finally:
         model_trainer.get_train_val_dataloaders = factory
 

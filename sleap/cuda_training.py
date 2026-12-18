@@ -115,8 +115,20 @@ class TrainingBatches:
         # buffer, not a list of full images or dense heatmaps.
         augment = ds.apply_aug
         ds.apply_aug = False
+        hits = 0
+
+        def sample(i):
+            nonlocal hits
+            if not hasattr(ds, "ssd_paths"):
+                return fixed_sample(ds, i)
+            from sleap.frame_cache import prepared_sample
+
+            values, hit = prepared_sample(ds, i, fixed_sample)
+            hits += hit
+            return values
+
         try:
-            image, points = fixed_sample(ds, 0)
+            image, points = sample(0)
             size = image.nbytes * len(ds)
             if (
                 image.dtype != torch.uint8
@@ -127,7 +139,7 @@ class TrainingBatches:
             coords = points.new_empty((len(ds), *points.shape))
             cache[0], coords[0] = image, points
             for i in range(1, len(ds)):
-                img, pts = fixed_sample(ds, i)
+                img, pts = sample(i)
                 if img.shape != image.shape or pts.shape != points.shape:
                     return None
                 cache[i], coords[i] = img, pts
@@ -139,6 +151,8 @@ class TrainingBatches:
         reserve = max(
             6 * 1024**3, batch_size * image.shape[-1] * image.shape[-2] * 1400
         )
+        if hasattr(ds, "ssd_paths"):
+            logger.info(f"SSD prepared: hits={hits}, built={len(ds)-hits}")
         cache = place_cache(cache, device, reserve)
         logger.info(
             f"GPU preprocessing enabled: {len(ds)} images, {size/2**30:.2f} GiB on {cache.device}"
